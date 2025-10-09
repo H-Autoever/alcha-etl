@@ -3,6 +3,7 @@ import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 @dataclass
@@ -23,28 +24,48 @@ class Settings:
     s3_key_template: Optional[str]
     state_s3_bucket: Optional[str]
     state_s3_key: Optional[str]
+    partition_field: str
+    filename_sequence_width: int
+    output_timezone: str
 
-    def render_s3_key(self, *, reference_time: Optional[datetime] = None) -> str:
-        now = reference_time or datetime.now(timezone.utc)
-        if now.tzinfo is None:
-            now = now.replace(tzinfo=timezone.utc)
+    def render_s3_key(
+        self,
+        *,
+        reference_time: Optional[datetime] = None,
+        context: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        zone = ZoneInfo(self.output_timezone)
+        base_time = reference_time or datetime.now(timezone.utc)
+        if base_time.tzinfo is None:
+            base_time = base_time.replace(tzinfo=timezone.utc)
+        now = base_time.astimezone(zone)
 
         formatted_timestamp = now.strftime(self.output_timestamp_format)
-        filename = self.output_filename_template.format(
-            collection=self.mongo_collection,
-            timestamp=formatted_timestamp,
+
+        template_context: Dict[str, Any] = {
+            "collection": self.mongo_collection,
+            "timestamp": formatted_timestamp,
+            "timestamp_obj": now,
+        }
+        if context:
+            template_context.update(context)
+
+        filename = self.output_filename_template.format(**template_context)
+
+        prefix = self.s3_prefix.rstrip("/") if self.s3_prefix else ""
+        if prefix:
+            prefix = f"{prefix}/"
+
+        key_context = dict(template_context)
+        key_context.update(
+            {
+                "prefix": prefix,
+                "filename": filename,
+            }
         )
 
-        prefix = f"{self.s3_prefix.rstrip('/')}/" if self.s3_prefix else ""
-
         if self.s3_key_template:
-            key = self.s3_key_template.format(
-                prefix=prefix,
-                collection=self.mongo_collection,
-                timestamp=formatted_timestamp,
-                timestamp_obj=now,
-                filename=filename,
-            )
+            key = self.s3_key_template.format(**key_context)
         else:
             key = f"{prefix}{filename}"
 
@@ -99,6 +120,9 @@ def load_settings() -> Settings:
         s3_key_template=os.getenv("S3_KEY_TEMPLATE"),
         state_s3_bucket=os.getenv("STATE_S3_BUCKET"),
         state_s3_key=os.getenv("STATE_S3_KEY"),
+        partition_field=os.getenv("PARTITION_FIELD", "vehicle_id"),
+        filename_sequence_width=_load_int_env("FILENAME_SEQUENCE_WIDTH", default=5),
+        output_timezone=_load_timezone_env("OUTPUT_TIMEZONE", default="UTC"),
     )
 
     return settings
@@ -142,4 +166,13 @@ def _load_optional_int_env(name: str) -> Optional[int]:
         raise SettingsError(f"Environment variable {name} must be an integer") from exc
     if value <= 0:
         raise SettingsError(f"Environment variable {name} must be positive")
+    return value
+
+
+def _load_timezone_env(name: str, *, default: str) -> str:
+    value = os.getenv(name, default)
+    try:
+        ZoneInfo(value)
+    except ZoneInfoNotFoundError as exc:
+        raise SettingsError(f"Invalid timezone '{value}' for {name}") from exc
     return value

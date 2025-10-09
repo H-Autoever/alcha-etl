@@ -26,13 +26,18 @@
    export MONGO_URI="mongodb://user:pass@host:27017/?authSource=admin"
    export MONGO_DATABASE="vehicle_telemetry"
    export MONGO_COLLECTION="realtime_data"
-   export S3_BUCKET="test-parquet-load-bucket"
+   export S3_BUCKET="team-alcha-etl-stage"
+   export S3_PREFIX="curated/realtime"
    export AWS_ACCESS_KEY_ID="your-access-key"
    export AWS_SECRET_ACCESS_KEY="your-secret-key"
    export AWS_REGION="ap-northeast-2"
    export LOOKBACK_SECONDS="600"
-   export S3_KEY_TEMPLATE="{collection}/dt={timestamp_obj:%Y-%m-%d}/hour={timestamp_obj:%H}/{filename}"
+   export OUTPUT_FILENAME_TEMPLATE="part-{vehicle_id}-{sequence}.snappy.parquet"
+   export S3_KEY_TEMPLATE="{prefix}year={timestamp_obj:%Y}/month={timestamp_obj:%m}/day={timestamp_obj:%d}/hour={timestamp_obj:%H}/{filename}"
    export STATE_S3_KEY="state/realtime-watermark.json"
+   export PARTITION_FIELD="vehicle_id"
+   export FILENAME_SEQUENCE_WIDTH="5"
+   export OUTPUT_TIMEZONE="Asia/Seoul"
 
    python -m app.etl
    ```
@@ -77,13 +82,16 @@ docker push <registry>/mongo-s3-parquet-etl:<tag>
 | `LOOKBACK_SECONDS`         | 최근 N초 범위 제한         |      | `None`                             |
 | `S3_BUCKET`                | 업로드 대상 버킷           |  ✔   | -                                  |
 | `S3_PREFIX`                | 업로드 경로 prefix         |      | ``                                 |
-| `S3_KEY_TEMPLATE`          | 파티셔닝/파일명 템플릿     |      | `None`                             |
+| `S3_KEY_TEMPLATE`          | 파티셔닝/파일명 템플릿 (`prefix`, `collection`, `timestamp`, `timestamp_obj`, `vehicle_id`, `sequence`, `filename` 사용 가능) |      | `None`                             |
 | `STATE_S3_BUCKET`          | 워터마크 상태 버킷         |      | `None` (=`S3_BUCKET`)              |
 | `STATE_S3_KEY`             | 워터마크 상태 키           |      | `None`                             |
-| `OUTPUT_FILENAME_TEMPLATE` | 파일명 템플릿              |      | `{collection}-{timestamp}.parquet` |
+| `OUTPUT_FILENAME_TEMPLATE` | 파일명 템플릿 (`vehicle_id`, `sequence` 포함 가능) |      | `{collection}-{timestamp}.parquet` |
 | `OUTPUT_TIMESTAMP_FORMAT`  | 타임스탬프 포맷            |      | `%Y%m%dT%H%M%SZ`                   |
+| `OUTPUT_TIMEZONE`          | 파티션 생성에 사용할 타임존 |      | `UTC`                              |
 | `PARQUET_COMPRESSION`      | Parquet 압축 방식          |      | `snappy`                           |
 | `AWS_REGION`               | AWS 리전                   |      | 환경변수 또는 IAM 설정             |
+| `PARTITION_FIELD`          | 파티션 기준 필드(차량 ID 등) |      | `vehicle_id`                       |
+| `FILENAME_SEQUENCE_WIDTH`  | 파일명 sequence 자리수      |      | `5`                                |
 
 ## GitOps 저장소와의 연계
 

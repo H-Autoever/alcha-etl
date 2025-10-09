@@ -1,8 +1,10 @@
 import json
 import logging
+from collections import defaultdict
+from dataclasses import dataclass
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, DefaultDict, Dict, Iterable, Iterator, List, Optional, Tuple
 
 import boto3
 import pandas as pd
@@ -21,6 +23,13 @@ from .config import Settings, SettingsError, load_settings
 logger = logging.getLogger("mongo_s3_parquet_etl")
 
 
+@dataclass
+class ParquetArtifact:
+    vehicle_id: str
+    payload: bytes
+    record_count: int
+
+
 def configure_logging() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -33,7 +42,7 @@ def run_etl(settings: Settings) -> None:
 
     s3_client = boto3.client("s3", region_name=settings.aws_region)
 
-    state_timestamp = load_state_watermark(s3_client, settings)
+    state_timestamp, sequence_state = load_state_watermark(s3_client, settings)
 
     effective_query = build_effective_query(
         base_query=settings.mongo_query,
@@ -59,19 +68,43 @@ def run_etl(settings: Settings) -> None:
             batch_size=settings.batch_size,
         )
 
-        parquet_bytes, record_count, max_timestamp = convert_to_parquet(
+        artifacts, max_timestamp = convert_to_partitioned_parquet(
             batches,
             compression=settings.parquet_compression,
+            partition_field=settings.partition_field,
         )
 
-    if record_count == 0:
+    if not artifacts:
         logger.warning("No documents matched the query; skipping S3 upload")
         return
 
-    object_key = settings.render_s3_key(reference_time=execution_time)
-    logger.info("Uploading %s documents to s3://%s/%s", record_count, settings.s3_bucket, object_key)
+    logger.info("Preparing upload for %s partition(s)", len(artifacts))
 
-    s3_client.put_object(Bucket=settings.s3_bucket, Key=object_key, Body=parquet_bytes)
+    sequences = dict(sequence_state)
+
+    for artifact in sorted(artifacts, key=lambda a: a.vehicle_id):
+        current_sequence = sequences.get(artifact.vehicle_id, 0)
+        sequence = str(current_sequence).zfill(settings.filename_sequence_width)
+        sequences[artifact.vehicle_id] = current_sequence + 1
+
+        key = settings.render_s3_key(
+            reference_time=execution_time,
+            context={
+                "vehicle_id": artifact.vehicle_id,
+                "sequence": sequence,
+            },
+        )
+
+        logger.info(
+            "Uploading %s records for %s to s3://%s/%s",
+            artifact.record_count,
+            artifact.vehicle_id,
+            settings.s3_bucket,
+            key,
+        )
+
+        s3_client.put_object(Bucket=settings.s3_bucket, Key=key, Body=artifact.payload)
+
     logger.info("Upload complete")
 
     if max_timestamp is not None:
@@ -79,6 +112,7 @@ def run_etl(settings: Settings) -> None:
             s3_client=s3_client,
             settings=settings,
             watermark=max_timestamp,
+            sequences=sequences,
         )
 
 
@@ -105,14 +139,15 @@ def stream_batches(
         cursor.close()
 
 
-def convert_to_parquet(
+def convert_to_partitioned_parquet(
     batches: Iterable[List[Dict[str, Any]]],
     *,
     compression: str,
-) -> Tuple[bytes, int, Optional[datetime]]:
-    sink = pa.BufferOutputStream()
-    parquet_writer: pq.ParquetWriter | None = None
-    total_records = 0
+    partition_field: str,
+) -> Tuple[List[ParquetArtifact], Optional[datetime]]:
+    sinks: Dict[str, pa.BufferOutputStream] = {}
+    writers: Dict[str, pq.ParquetWriter] = {}
+    record_counts: DefaultDict[str, int] = defaultdict(int)
     max_timestamp: Optional[datetime] = None
 
     try:
@@ -129,28 +164,50 @@ def convert_to_parquet(
             if frame.empty:
                 continue
 
-            table = pa.Table.from_pandas(frame, preserve_index=False)
-
-            if parquet_writer is None:
-                parquet_writer = pq.ParquetWriter(
-                    sink,
-                    table.schema,
-                    compression=compression,
-                    use_deprecated_int96_timestamps=False,
+            if partition_field not in frame.columns:
+                raise SettingsError(
+                    f"Partition field '{partition_field}' not found in dataset columns: {list(frame.columns)}"
                 )
 
-            parquet_writer.write_table(table)
-            total_records += len(frame)
+            for partition_value, vehicle_frame in frame.groupby(partition_field):
+                if pd.isna(partition_value):
+                    logger.warning("Skipping records with missing %s", partition_field)
+                    continue
+
+                sanitized_value = _sanitize_partition_value(partition_value)
+                table = pa.Table.from_pandas(vehicle_frame, preserve_index=False)
+
+                writer = writers.get(sanitized_value)
+                if writer is None:
+                    sink = pa.BufferOutputStream()
+                    writer = pq.ParquetWriter(
+                        sink,
+                        table.schema,
+                        compression=compression,
+                        use_deprecated_int96_timestamps=False,
+                    )
+                    sinks[sanitized_value] = sink
+                    writers[sanitized_value] = writer
+
+                writer.write_table(table)
+                record_counts[sanitized_value] += len(table)
 
     finally:
-        if parquet_writer is not None:
-            parquet_writer.close()
+        for writer in writers.values():
+            writer.close()
 
-    if total_records == 0:
-        return b"", 0, None
+    artifacts: List[ParquetArtifact] = []
+    for vehicle_id, sink in sinks.items():
+        payload = sink.getvalue().to_pybytes()
+        artifacts.append(
+            ParquetArtifact(
+                vehicle_id=vehicle_id,
+                payload=payload,
+                record_count=record_counts[vehicle_id],
+            )
+        )
 
-    parquet_buffer = sink.getvalue().to_pybytes()
-    return parquet_buffer, total_records, max_timestamp
+    return artifacts, max_timestamp
 
 
 def _normalize_batch(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -170,6 +227,12 @@ def _sanitize(value: Any) -> Any:
     if isinstance(value, list):
         return [_sanitize(item) for item in value]
     return value
+
+
+def _sanitize_partition_value(value: Any) -> str:
+    text = str(value)
+    sanitized = text.replace("/", "_")
+    return sanitized
 
 
 def _max_timestamp(documents: List[Dict[str, Any]]) -> Optional[datetime]:
@@ -235,10 +298,12 @@ def build_effective_query(
     return {"$and": clauses}
 
 
-def load_state_watermark(s3_client: BaseClient, settings: Settings) -> Optional[datetime]:
+def load_state_watermark(
+    s3_client: BaseClient, settings: Settings
+) -> tuple[Optional[datetime], Dict[str, int]]:
     state_key = settings.state_s3_key
     if not state_key:
-        return None
+        return None, {}
 
     bucket = settings.state_s3_bucket or settings.s3_bucket
     try:
@@ -247,7 +312,7 @@ def load_state_watermark(s3_client: BaseClient, settings: Settings) -> Optional[
         error_code = exc.response.get("Error", {}).get("Code")
         if error_code in {"NoSuchKey", "404"}:
             logger.info("No existing watermark state found at s3://%s/%s", bucket, state_key)
-            return None
+            return None, {}
         logger.error("Failed to fetch watermark state: %s", exc)
         raise
 
@@ -255,26 +320,42 @@ def load_state_watermark(s3_client: BaseClient, settings: Settings) -> Optional[
         payload = json.loads(response["Body"].read().decode("utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         logger.error("Invalid watermark state format: %s", exc)
-        return None
+        return None, {}
 
     timestamp_str = payload.get("last_successful_timestamp")
-    if not isinstance(timestamp_str, str):
-        return None
+    parsed_timestamp: Optional[datetime] = None
+    if isinstance(timestamp_str, str):
+        try:
+            parsed_timestamp = datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
+            if parsed_timestamp.tzinfo is None:
+                parsed_timestamp = parsed_timestamp.replace(tzinfo=timezone.utc)
+        except ValueError:
+            logger.warning("Unable to parse watermark timestamp '%s'", timestamp_str)
 
-    try:
-        parsed = datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
-    except ValueError:
-        logger.warning("Unable to parse watermark timestamp '%s'", timestamp_str)
-        return None
+    sequence_raw = payload.get("sequence", {})
+    sequence_map: Dict[str, int] = {}
+    if isinstance(sequence_raw, dict):
+        for key, value in sequence_raw.items():
+            try:
+                sequence_map[str(key)] = int(value)
+            except (TypeError, ValueError):
+                continue
 
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+    if parsed_timestamp is not None:
+        logger.info(
+            "Loaded watermark %s from s3://%s/%s", parsed_timestamp.isoformat(), bucket, state_key
+        )
 
-    logger.info("Loaded watermark %s from s3://%s/%s", parsed.isoformat(), bucket, state_key)
-    return parsed
+    return parsed_timestamp, sequence_map
 
 
-def persist_state_watermark(*, s3_client: BaseClient, settings: Settings, watermark: datetime) -> None:
+def persist_state_watermark(
+    *,
+    s3_client: BaseClient,
+    settings: Settings,
+    watermark: datetime,
+    sequences: Dict[str, int],
+) -> None:
     state_key = settings.state_s3_key
     if not state_key:
         return
@@ -283,9 +364,11 @@ def persist_state_watermark(*, s3_client: BaseClient, settings: Settings, waterm
     if watermark.tzinfo is None:
         watermark = watermark.replace(tzinfo=timezone.utc)
 
+    sequence_payload = {str(key): int(value) for key, value in sequences.items()}
     payload = {
         "last_successful_timestamp": watermark.isoformat(),
         "collection": settings.mongo_collection,
+        "sequence": sequence_payload,
     }
 
     try:
@@ -295,7 +378,12 @@ def persist_state_watermark(*, s3_client: BaseClient, settings: Settings, waterm
             Body=json.dumps(payload).encode("utf-8"),
             ContentType="application/json",
         )
-        logger.info("Updated watermark to %s at s3://%s/%s", watermark.isoformat(), bucket, state_key)
+        logger.info(
+            "Updated watermark to %s at s3://%s/%s",
+            watermark.isoformat(),
+            bucket,
+            state_key,
+        )
     except (ClientError, Boto3Error) as exc:
         logger.error("Failed to persist watermark state: %s", exc)
 
