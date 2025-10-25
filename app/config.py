@@ -97,7 +97,7 @@ def load_settings() -> Settings:
         s3_bucket=s3_bucket,
         s3_prefix=os.getenv("S3_PREFIX", ""),
         output_filename_template=os.getenv(
-            "OUTPUT_FILENAME_TEMPLATE", "{collection}-{timestamp}.parquet"
+            "OUTPUT_FILENAME_TEMPLATE", "{sequence}.snappy.parquet"
         ),
         output_timestamp_format=os.getenv("OUTPUT_TIMESTAMP_FORMAT", "%Y%m%dT%H%M%SZ"),
         parquet_compression=os.getenv("PARQUET_COMPRESSION", "snappy"),

@@ -97,14 +97,16 @@ def convert_to_partitioned_parquet(
             if "timestamp" not in frame.columns:
                 raise SettingsError("Partitioning by document timestamp requires a 'timestamp' field")
 
-            frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
-            frame = frame.dropna(subset=["timestamp"])
+            frame["_timestamp_dt"] = pd.to_datetime(
+                frame["timestamp"], utc=True, errors="coerce"
+            )
+            frame = frame.dropna(subset=["_timestamp_dt"])
             if frame.empty:
                 logger.warning("Skipping batch with no valid timestamp values")
                 continue
 
             # Redshift 조회를 위해 S3 경로를 이벤트 발생 시각(UTC) 기준 시간 단위로 정렬
-            frame["_partition_time"] = frame["timestamp"].dt.floor("H")
+            frame["_partition_time"] = frame["_timestamp_dt"].dt.floor("H")
             frame = frame.dropna(subset=["_partition_time"])
             if frame.empty:
                 logger.warning("Skipping batch with no partitionable timestamps after flooring to hour")
@@ -122,6 +124,10 @@ def convert_to_partitioned_parquet(
                     partition_dt = partition_dt.astimezone(timezone.utc)
 
                 partition_frame = partition_frame.drop(columns=["_partition_time"])
+                partition_frame["timestamp"] = partition_frame["_timestamp_dt"].apply(
+                    _timestamp_to_iso8601
+                )
+                partition_frame = partition_frame.drop(columns=["_timestamp_dt"])
                 table = pa.Table.from_pandas(partition_frame, preserve_index=False)
 
                 writer = writers.get(partition_dt)
@@ -197,6 +203,12 @@ def _max_timestamp(documents: List[Dict[str, Any]]) -> Optional[datetime]:
         if latest is None or candidate > latest:
             latest = candidate
     return latest
+
+
+def _timestamp_to_iso8601(value: datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.isoformat().replace("+00:00", "Z")
 
 
 # 쿼리를 조합해서 처리해야 할 데이터 범위 결정 #
