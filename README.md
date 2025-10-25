@@ -32,12 +32,11 @@
    export AWS_SECRET_ACCESS_KEY="your-secret-key"
    export AWS_REGION="ap-northeast-2"
    export LOOKBACK_SECONDS="600"
-   export OUTPUT_FILENAME_TEMPLATE="part-{vehicle_id}-{sequence}.snappy.parquet"
+   export OUTPUT_FILENAME_TEMPLATE="{sequence}.snappy.parquet"
    export S3_KEY_TEMPLATE="{prefix}year={timestamp_obj:%Y}/month={timestamp_obj:%m}/day={timestamp_obj:%d}/hour={timestamp_obj:%H}/{filename}"
    export STATE_S3_KEY="state/realtime-watermark.json"
-   export PARTITION_FIELD="vehicle_id"
    export FILENAME_SEQUENCE_WIDTH="5"
-   export OUTPUT_TIMEZONE="Asia/Seoul"
+   export OUTPUT_TIMEZONE="UTC"
 
    python -m app.etl
    ```
@@ -71,27 +70,28 @@ docker push <registry>/mongo-s3-parquet-etl:<tag>
 
 ## 환경 변수 요약
 
-| 이름                       | 설명                       | 필수 | 기본값                             |
-| -------------------------- | -------------------------- | :--: | ---------------------------------- |
-| `MONGO_URI`                | MongoDB 접속 URI           |  ✔   | -                                  |
-| `MONGO_DATABASE`           | 대상 데이터베이스          |  ✔   | -                                  |
-| `MONGO_COLLECTION`         | 대상 컬렉션                |  ✔   | -                                  |
-| `MONGO_QUERY`              | 추출 조건(JSON 문자열)     |      | `{}`                               |
-| `MONGO_PROJECTION`         | 필드 프로젝션(JSON 문자열) |      | `None`                             |
-| `MONGO_BATCH_SIZE`         | 커서 배치 크기             |      | `1000`                             |
-| `LOOKBACK_SECONDS`         | 최근 N초 범위 제한         |      | `None`                             |
-| `S3_BUCKET`                | 업로드 대상 버킷           |  ✔   | -                                  |
-| `S3_PREFIX`                | 업로드 경로 prefix         |      | ``                                 |
-| `S3_KEY_TEMPLATE`          | 파티셔닝/파일명 템플릿 (`prefix`, `collection`, `timestamp`, `timestamp_obj`, `vehicle_id`, `sequence`, `filename` 사용 가능) |      | `None`                             |
-| `STATE_S3_BUCKET`          | 워터마크 상태 버킷         |      | `None` (=`S3_BUCKET`)              |
-| `STATE_S3_KEY`             | 워터마크 상태 키           |      | `None`                             |
-| `OUTPUT_FILENAME_TEMPLATE` | 파일명 템플릿 (`vehicle_id`, `sequence` 포함 가능) |      | `{collection}-{timestamp}.parquet` |
-| `OUTPUT_TIMESTAMP_FORMAT`  | 타임스탬프 포맷            |      | `%Y%m%dT%H%M%SZ`                   |
-| `OUTPUT_TIMEZONE`          | 파티션 생성에 사용할 타임존 |      | `UTC`                              |
-| `PARQUET_COMPRESSION`      | Parquet 압축 방식          |      | `snappy`                           |
-| `AWS_REGION`               | AWS 리전                   |      | 환경변수 또는 IAM 설정             |
-| `PARTITION_FIELD`          | 파티션 기준 필드(차량 ID 등) |      | `vehicle_id`                       |
-| `FILENAME_SEQUENCE_WIDTH`  | 파일명 sequence 자리수      |      | `5`                                |
+| 이름                       | 설명                                                                                                                             | 필수 | 기본값                             |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | :--: | ---------------------------------- |
+| `MONGO_URI`                | MongoDB 접속 URI                                                                                                                 |  ✔   | -                                  |
+| `MONGO_DATABASE`           | 대상 데이터베이스                                                                                                                |  ✔   | -                                  |
+| `MONGO_COLLECTION`         | 대상 컬렉션                                                                                                                      |  ✔   | -                                  |
+| `MONGO_QUERY`              | 추출 조건(JSON 문자열)                                                                                                           |      | `{}`                               |
+| `MONGO_PROJECTION`         | 필드 프로젝션(JSON 문자열)                                                                                                       |      | `None`                             |
+| `MONGO_BATCH_SIZE`         | 커서 배치 크기                                                                                                                   |      | `1000`                             |
+| `LOOKBACK_SECONDS`         | 최근 N초 범위 제한                                                                                                               |      | `None`                             |
+| `S3_BUCKET`                | 업로드 대상 버킷                                                                                                                 |  ✔   | -                                  |
+| `S3_PREFIX`                | 업로드 경로 prefix                                                                                                               |      | ``                                 |
+| `S3_KEY_TEMPLATE`          | 파티셔닝/파일명 템플릿 (`prefix`, `collection`, `timestamp`, `timestamp_obj`, `sequence`, `partition_key`, `filename` 사용 가능) |      | `None`                             |
+| `STATE_S3_BUCKET`          | 워터마크 상태 버킷                                                                                                               |      | `None` (=`S3_BUCKET`)              |
+| `STATE_S3_KEY`             | 워터마크 상태 키                                                                                                                 |      | `None`                             |
+| `OUTPUT_FILENAME_TEMPLATE` | 파일명 템플릿 (`sequence` 등 context 사용 가능)                                                                                  |      | `{collection}-{timestamp}.parquet` |
+| `OUTPUT_TIMESTAMP_FORMAT`  | 타임스탬프 포맷                                                                                                                  |      | `%Y%m%dT%H%M%SZ`                   |
+| `OUTPUT_TIMEZONE`          | 파티션 생성에 사용할 타임존                                                                                                      |      | `UTC`                              |
+| `PARQUET_COMPRESSION`      | Parquet 압축 방식                                                                                                                |      | `snappy`                           |
+| `AWS_REGION`               | AWS 리전                                                                                                                         |      | 환경변수 또는 IAM 설정             |
+| `FILENAME_SEQUENCE_WIDTH`  | 파일명 sequence 자리수                                                                                                           |      | `5`                                |
+
+MongoDB 문서의 `timestamp` 필드는 UTC 기준으로 해석되며, 시간 단위(`floor('H')`)로 잘라 S3 경로 템플릿의 `timestamp`/`timestamp_obj` 값으로 전달됩니다. 한 시간 구간(UTC)에 속한 문서는 하나의 Parquet 파일로 합쳐지며, `S3_KEY_TEMPLATE`에서 날짜·시간 파티션을 구성하면 Redshift가 이벤트 발생 시점 기준으로 데이터를 조회할 수 있습니다.
 
 ## GitOps 저장소와의 연계
 

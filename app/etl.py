@@ -6,7 +6,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from typing import Any, DefaultDict, Dict, Iterable, Iterator, List, Optional, Tuple
 
-import boto3
+import boto3 # AWS 서비스를 위한 Python API를 제공하는 SDK
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -24,98 +24,23 @@ logger = logging.getLogger("mongo_s3_parquet_etl")
 
 
 @dataclass
-class ParquetArtifact:
-    vehicle_id: str
-    payload: bytes
-    record_count: int
+class ParquetArtifact: # Parquet 파일 단위를 표현하는 객체
+    partition_time: datetime # 파티셔닝 기준(UTC, 시간 단위)
+    payload: bytes # Parquet 파일의 바이너리 데이터
+    record_count: int # 포함된 레코드 개수
 
-
+# INFO 레벨 이상 메시지만 출력하도록 콘솔 로그 형식 설정
 def configure_logging() -> None:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
     )
 
-
-def run_etl(settings: Settings) -> None:
-    execution_time = datetime.now(timezone.utc)
-
-    s3_client = boto3.client("s3", region_name=settings.aws_region)
-
-    state_timestamp, sequence_state = load_state_watermark(s3_client, settings)
-
-    effective_query = build_effective_query(
-        base_query=settings.mongo_query,
-        lookback_seconds=settings.lookback_seconds,
-        last_successful_timestamp=state_timestamp,
-        current_time=execution_time,
-    )
-
-    logger.info(
-        "Starting ETL for collection '%s' in database '%s' with query %s",
-        settings.mongo_collection,
-        settings.mongo_database,
-        effective_query,
-    )
-
-    with MongoClient(settings.mongo_uri) as client:
-        collection = client[settings.mongo_database][settings.mongo_collection]
-
-        batches = stream_batches(
-            collection=collection,
-            query=effective_query,
-            projection=settings.mongo_projection,
-            batch_size=settings.batch_size,
-        )
-
-        artifacts, max_timestamp = convert_to_partitioned_parquet(
-            batches,
-            compression=settings.parquet_compression,
-            partition_field=settings.partition_field,
-        )
-
-    if not artifacts:
-        logger.warning("No documents matched the query; skipping S3 upload")
-        return
-
-    logger.info("Preparing upload for %s partition(s)", len(artifacts))
-
-    sequences = dict(sequence_state)
-
-    for artifact in sorted(artifacts, key=lambda a: a.vehicle_id):
-        current_sequence = sequences.get(artifact.vehicle_id, 0)
-        sequence = str(current_sequence).zfill(settings.filename_sequence_width)
-        sequences[artifact.vehicle_id] = current_sequence + 1
-
-        key = settings.render_s3_key(
-            reference_time=execution_time,
-            context={
-                "vehicle_id": artifact.vehicle_id,
-                "sequence": sequence,
-            },
-        )
-
-        logger.info(
-            "Uploading %s records for %s to s3://%s/%s",
-            artifact.record_count,
-            artifact.vehicle_id,
-            settings.s3_bucket,
-            key,
-        )
-
-        s3_client.put_object(Bucket=settings.s3_bucket, Key=key, Body=artifact.payload)
-
-    logger.info("Upload complete")
-
-    if max_timestamp is not None:
-        persist_state_watermark(
-            s3_client=s3_client,
-            settings=settings,
-            watermark=max_timestamp,
-            sequences=sequences,
-        )
-
-
+# 배치 단위로 데이터 읽기 #
+# 1. collection.find()로 커서 생성
+# 2. 문서를 하나씩 읽어 batch_size만큼 쌓으면 yield
+# 3. 마지막 잔여 batch도 yield
+# 4. 종료 시 cursor.close()
 def stream_batches(
     collection: Collection,
     query: Dict[str, Any],
@@ -138,16 +63,21 @@ def stream_batches(
     finally:
         cursor.close()
 
-
+# Parquet 변환 #
+# 1. 각 배치마다 _normalize_batch() 호출 → ObjectId, Decimal 등 변환
+# 2. Pandas로 DataFrame 변환 (json_normalize)
+# 3. Timestamp(시간 단위)로 그룹핑
+# 4. 각 그룹마다 PyArrow ParquetWriter로 in-memory Parquet 작성
+# 5. 결과를 ParquetArtifact 리스트로 반환
+# 6. 동시에 max_timestamp 추출 (가장 최근 문서의 timestamp)
 def convert_to_partitioned_parquet(
     batches: Iterable[List[Dict[str, Any]]],
     *,
     compression: str,
-    partition_field: str,
 ) -> Tuple[List[ParquetArtifact], Optional[datetime]]:
-    sinks: Dict[str, pa.BufferOutputStream] = {}
-    writers: Dict[str, pq.ParquetWriter] = {}
-    record_counts: DefaultDict[str, int] = defaultdict(int)
+    sinks: Dict[datetime, pa.BufferOutputStream] = {}
+    writers: Dict[datetime, pq.ParquetWriter] = {}
+    record_counts: DefaultDict[datetime, int] = defaultdict(int)
     max_timestamp: Optional[datetime] = None
 
     try:
@@ -164,20 +94,37 @@ def convert_to_partitioned_parquet(
             if frame.empty:
                 continue
 
-            if partition_field not in frame.columns:
-                raise SettingsError(
-                    f"Partition field '{partition_field}' not found in dataset columns: {list(frame.columns)}"
-                )
+            if "timestamp" not in frame.columns:
+                raise SettingsError("Partitioning by document timestamp requires a 'timestamp' field")
 
-            for partition_value, vehicle_frame in frame.groupby(partition_field):
-                if pd.isna(partition_value):
-                    logger.warning("Skipping records with missing %s", partition_field)
+            frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
+            frame = frame.dropna(subset=["timestamp"])
+            if frame.empty:
+                logger.warning("Skipping batch with no valid timestamp values")
+                continue
+
+            # Redshift 조회를 위해 S3 경로를 이벤트 발생 시각(UTC) 기준 시간 단위로 정렬
+            frame["_partition_time"] = frame["timestamp"].dt.floor("H")
+            frame = frame.dropna(subset=["_partition_time"])
+            if frame.empty:
+                logger.warning("Skipping batch with no partitionable timestamps after flooring to hour")
+                continue
+
+            for partition_time, partition_frame in frame.groupby("_partition_time"):
+                if pd.isna(partition_time):
+                    logger.warning("Skipping records with missing partition timestamp")
                     continue
 
-                sanitized_value = _sanitize_partition_value(partition_value)
-                table = pa.Table.from_pandas(vehicle_frame, preserve_index=False)
+                partition_dt = partition_time.to_pydatetime()
+                if partition_dt.tzinfo is None:
+                    partition_dt = partition_dt.replace(tzinfo=timezone.utc)
+                else:
+                    partition_dt = partition_dt.astimezone(timezone.utc)
 
-                writer = writers.get(sanitized_value)
+                partition_frame = partition_frame.drop(columns=["_partition_time"])
+                table = pa.Table.from_pandas(partition_frame, preserve_index=False)
+
+                writer = writers.get(partition_dt)
                 if writer is None:
                     sink = pa.BufferOutputStream()
                     writer = pq.ParquetWriter(
@@ -186,37 +133,38 @@ def convert_to_partitioned_parquet(
                         compression=compression,
                         use_deprecated_int96_timestamps=False,
                     )
-                    sinks[sanitized_value] = sink
-                    writers[sanitized_value] = writer
+                    sinks[partition_dt] = sink
+                    writers[partition_dt] = writer
 
                 writer.write_table(table)
-                record_counts[sanitized_value] += len(table)
+                record_counts[partition_dt] += len(table)
 
     finally:
         for writer in writers.values():
             writer.close()
 
     artifacts: List[ParquetArtifact] = []
-    for vehicle_id, sink in sinks.items():
+    for partition_time, sink in sinks.items():
         payload = sink.getvalue().to_pybytes()
         artifacts.append(
             ParquetArtifact(
-                vehicle_id=vehicle_id,
+                partition_time=partition_time,
                 payload=payload,
-                record_count=record_counts[vehicle_id],
+                record_count=record_counts[partition_time],
             )
         )
 
     return artifacts, max_timestamp
 
-
+# MongoDB 특유 타입 정리용 함수 # 
+# 한 batch 전체를 sanitize 적용
 def _normalize_batch(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     normalized: List[Dict[str, Any]] = []
     for document in batch:
         normalized.append(_sanitize(document))
     return normalized
 
-
+# ObjectId → str, Decimal128 → float, dict/list 재귀 변환
 def _sanitize(value: Any) -> Any:
     if isinstance(value, ObjectId):
         return str(value)
@@ -228,13 +176,7 @@ def _sanitize(value: Any) -> Any:
         return [_sanitize(item) for item in value]
     return value
 
-
-def _sanitize_partition_value(value: Any) -> str:
-    text = str(value)
-    sanitized = text.replace("/", "_")
-    return sanitized
-
-
+# 각 문서의 timestamp 필드에서 가장 최신값을 찾아 반환 -> ETL 워터마크로 사용
 def _max_timestamp(documents: List[Dict[str, Any]]) -> Optional[datetime]:
     latest: Optional[datetime] = None
     for document in documents:
@@ -257,17 +199,7 @@ def _max_timestamp(documents: List[Dict[str, Any]]) -> Optional[datetime]:
     return latest
 
 
-def main() -> None:
-    configure_logging()
-    try:
-        settings = load_settings()
-    except SettingsError as exc:
-        logger.error("%s", exc)
-        raise SystemExit(1) from exc
-
-    run_etl(settings)
-
-
+# 쿼리를 조합해서 처리해야 할 데이터 범위 결정 #
 def build_effective_query(
     *,
     base_query: Dict[str, Any],
@@ -387,6 +319,96 @@ def persist_state_watermark(
     except (ClientError, Boto3Error) as exc:
         logger.error("Failed to persist watermark state: %s", exc)
 
+## 메인 파이프라인 함수 ##
+def run_etl(settings: Settings) -> None:
+    execution_time = datetime.now(timezone.utc) # 1. 실행 시간 기록
+
+    s3_client = boto3.client("s3", region_name=settings.aws_region) # 2. S3 클라이언트 생성
+
+    state_timestamp, sequence_state = load_state_watermark(s3_client, settings) # 3. 이전 워터마크 로드 (마지막으로 성공한 timestamp + 파일 시퀀스 정보)
+
+    effective_query = build_effective_query( # 4. MongoDB 쿼리 구성 : 기본 쿼리 + 시간 조건(timestamp > last_successful_timestamp)
+        base_query=settings.mongo_query,
+        lookback_seconds=settings.lookback_seconds,
+        last_successful_timestamp=state_timestamp,
+        current_time=execution_time,
+    )
+
+    logger.info(
+        "Starting ETL for collection '%s' in database '%s' with query %s",
+        settings.mongo_collection,
+        settings.mongo_database,
+        effective_query,
+    )
+
+    # MongoDB 연결
+    with MongoClient(settings.mongo_uri) as client:
+        collection = client[settings.mongo_database][settings.mongo_collection]
+
+        batches = stream_batches( # 5. 배치 단위로 데이터 읽기 : generator로 stream 처리 (메모리 효율적)
+            collection=collection,
+            query=effective_query,
+            projection=settings.mongo_projection,
+            batch_size=settings.batch_size,
+        )
+
+        artifacts, max_timestamp = convert_to_partitioned_parquet( # 6. Parquet 변환 : 데이터 normalize → 시간 단위 Parquet 생성 → 최대 timestamp 계산 (워터마크 갱신용)
+            batches,
+            compression=settings.parquet_compression,
+        )
+
+    if not artifacts:
+        logger.warning("No documents matched the query; skipping S3 upload")
+        return
+
+    logger.info("Preparing upload for %s partition(s)", len(artifacts))
+
+    sequences = dict(sequence_state)
+
+    for artifact in sorted(artifacts, key=lambda a: a.partition_time): # 8. S3 업로드
+        partition_key = artifact.partition_time.isoformat()
+
+        current_sequence = sequences.get(partition_key, 0)
+        sequence = str(current_sequence).zfill(settings.filename_sequence_width)
+        sequences[partition_key] = current_sequence + 1
+
+        key = settings.render_s3_key(
+            reference_time=artifact.partition_time,
+            context={
+                "sequence": sequence,
+                "partition_key": partition_key,
+            },
+        )
+
+        logger.info(
+            "Uploading %s records for partition %s to s3://%s/%s",
+            artifact.record_count,
+            partition_key,
+            settings.s3_bucket,
+            key,
+        )
+
+        s3_client.put_object(Bucket=settings.s3_bucket, Key=key, Body=artifact.payload)
+
+    logger.info("Upload complete")
+
+    if max_timestamp is not None: # 9. 워터마크 갱신
+        persist_state_watermark(
+            s3_client=s3_client,
+            settings=settings,
+            watermark=max_timestamp,
+            sequences=sequences,
+        )
+
+def main() -> None:
+    configure_logging()
+    try:
+        settings = load_settings()
+    except SettingsError as exc:
+        logger.error("%s", exc)
+        raise SystemExit(1) from exc
+
+    run_etl(settings)
 
 if __name__ == "__main__":
     main()
