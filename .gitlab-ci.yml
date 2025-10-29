@@ -1,4 +1,4 @@
-image: docker:24.0.7
+image: python:3.11-slim
 
 services:
   - docker:24.0.7-dind
@@ -20,7 +20,8 @@ cache:
     - .cache/pip
 
 before_script:
-  - apk add --no-cache python3 py3-pip python3-dev build-base cmake ninja aws-cli
+  - apt-get update
+  - apt-get install -y --no-install-recommends docker.io awscli build-essential cmake ninja-build
   - python3 -m venv .venv
   - source .venv/bin/activate
   - pip install --upgrade pip
@@ -36,8 +37,6 @@ unit_tests:
     - isort --check-only app
     - pylint app
     - mypy app
-  tags:
-    - alcha-etl
 
 build_image:
   stage: build
@@ -51,5 +50,3 @@ build_image:
   artifacts:
     reports:
       dotenv: build.env
-  tags:
-    - alcha-etl
