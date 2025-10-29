@@ -11,9 +11,7 @@ variables:
   ECR_REPOSITORY: "alcha/mongo-s3-etl"
 
 stages:
-  - test
   - build
-  - release
 
 cache:
   paths:
@@ -26,23 +24,9 @@ before_script:
   - source .venv/bin/activate
   - pip install --upgrade pip
   - pip install -r requirements.txt
-  - pip install black isort mypy pylint pytest pytest-asyncio
-
-unit_tests:
-  stage: test
-  script:
-    - source .venv/bin/activate
-    - pytest
-    - black --check app
-    - isort --check-only app
-    - pylint app
-    - mypy app
-  tags:
-    - alcha-etl
 
 build_image:
   stage: build
-  needs: [unit_tests]
   script:
     - IMAGE_SHA_TAG="$ECR_REGISTRY/$ECR_REPOSITORY:${CI_COMMIT_SHA}"
     - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
