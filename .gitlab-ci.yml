@@ -20,7 +20,7 @@ cache:
     - .cache/pip
 
 before_script:
-  - apk add --no-cache python3 py3-pip python3-dev build-base aws-cli
+  - apk add --no-cache python3 py3-pip python3-dev build-base cmake ninja aws-cli
   - python3 -m venv .venv
   - source .venv/bin/activate
   - pip install --upgrade pip
