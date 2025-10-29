@@ -1,0 +1,53 @@
+image: docker:24.0.7
+
+services:
+  - docker:24.0.7-dind
+
+variables:
+  DOCKER_HOST: tcp://docker:2375
+  DOCKER_DRIVER: overlay2
+  PYTHON_VERSION: "3.11"
+  ECR_REGISTRY: "504554670497.dkr.ecr.ap-northeast-2.amazonaws.com"
+  ECR_REPOSITORY: "alcha/mongo-s3-etl"
+
+stages:
+  - test
+  - build
+  - release
+
+cache:
+  paths:
+    - .cache/pip
+
+before_script:
+  - apk add --no-cache python3 py3-pip python3-dev build-base aws-cli
+  - python3 -m venv .venv
+  - source .venv/bin/activate
+  - pip install --upgrade pip
+  - pip install -r requirements.txt
+  - pip install black isort mypy pylint pytest pytest-asyncio
+
+unit_tests:
+  stage: test
+  script:
+    - source .venv/bin/activate
+    - pytest
+    - black --check app
+    - isort --check-only app
+    - pylint app
+    - mypy app
+
+build_image:
+  stage: build
+  needs: [unit_tests]
+  script:
+    - IMAGE_SHA_TAG="$ECR_REGISTRY/$ECR_REPOSITORY:${CI_COMMIT_SHA}"
+    - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+    - docker build -t "$IMAGE_SHA_TAG" .
+    - docker push "$IMAGE_SHA_TAG"
+    - echo "IMAGE_SHA_TAG=$IMAGE_SHA_TAG" > build.env
+  artifacts:
+    reports:
+      dotenv: build.env
+  tags:
+    - alcha-etl
