@@ -204,7 +204,7 @@ def _max_timestamp(documents: List[Dict[str, Any]]) -> Optional[datetime]:
             latest = candidate
     return latest
 
-# datetime 타입을 문자열로 변환
+# datetime 타입을 문자열로 변환 #
 def _timestamp_to_iso8601(value: datetime) -> str:
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
