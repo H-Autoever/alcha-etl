@@ -228,10 +228,10 @@ def build_effective_query(
 
     if lookback_seconds is not None:
         threshold = current_time - timedelta(seconds=lookback_seconds)
-        clauses.append({"timestamp": {"$gte": threshold}})
+        clauses.append({"timestamp": {"$gte": _timestamp_to_iso8601(threshold)}})
 
     if last_successful_timestamp is not None:
-        clauses.append({"timestamp": {"$gt": last_successful_timestamp}})
+        clauses.append({"timestamp": {"$gt": _timestamp_to_iso8601(last_successful_timestamp)}})
 
     if not clauses:
         return {}
@@ -310,7 +310,7 @@ def persist_state_watermark(
 
     sequence_payload = {str(key): int(value) for key, value in sequences.items()}
     payload = {
-        "last_successful_timestamp": watermark.isoformat(),
+        "last_successful_timestamp": _timestamp_to_iso8601(watermark),
         "collection": settings.mongo_collection,
         "sequence": sequence_payload,
     }
@@ -368,7 +368,7 @@ def run_etl(settings: Settings) -> None:
             batches,
             compression=settings.parquet_compression,
         )
-
+        logger.info(artifacts)
     if not artifacts:
         logger.warning("No documents matched the query; skipping S3 upload")
         return
