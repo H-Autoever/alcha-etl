@@ -1,40 +1,24 @@
-image: python:3.11-slim
-
-services:
-  - docker:24.0.7-dind
-
-variables:
-  DOCKER_HOST: tcp://docker:2375
-  DOCKER_DRIVER: overlay2
-  PYTHON_VERSION: "3.11"
-  ECR_REGISTRY: "504554670497.dkr.ecr.ap-northeast-2.amazonaws.com"
-  ECR_REPOSITORY: "alcha/mongo-s3-etl"
-
 stages:
   - build
 
-cache:
-  paths:
-    - .cache/pip
-
-before_script:
-  - apt-get update
-  - apt-get install -y --no-install-recommends docker.io awscli build-essential cmake ninja-build
-  - python3 -m venv .venv
-  - source .venv/bin/activate
-  - pip install --upgrade pip
-  - pip install -r requirements.txt
-
 build_image:
   stage: build
-  script:
-    - IMAGE_SHA_TAG="$ECR_REGISTRY/$ECR_REPOSITORY:${CI_COMMIT_SHA}"
+  image: docker:24.0.7
+  services:
+    - docker:24.0.7-dind
+  variables:
+    DOCKER_TLS_CERTDIR: ""
+  before_script:
+    - apk add --no-cache curl python3 py3-pip
+    - pip install --upgrade pip
+    - pip install awscli
     - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
-    - docker build -t "$IMAGE_SHA_TAG" .
-    - docker push "$IMAGE_SHA_TAG"
-    - echo "IMAGE_SHA_TAG=$IMAGE_SHA_TAG" > build.env
-  artifacts:
-    reports:
-      dotenv: build.env
+  script:
+    - IMAGE_TAG="$ECR_REGISTRY/$ECR_REPOSITORY:${CI_COMMIT_SHA}"
+    - docker build -t "$IMAGE_TAG" .
+    - docker push "$IMAGE_TAG"
+    - echo "IMAGE_TAG=$IMAGE_TAG"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
   tags:
     - alcha-etl
