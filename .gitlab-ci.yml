@@ -36,6 +36,8 @@ unit_tests:
     - isort --check-only app
     - pylint app
     - mypy app
+  tags:
+    - alcha-etl
 
 build_image:
   stage: build
